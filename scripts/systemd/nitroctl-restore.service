@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore nitroctl settings (keyboard lighting, profile, fans, charge limit)
+Documentation=file:///usr/local/share/doc/nitroctl/README.md
+After=systemd-modules-load.service systemd-udev-settle.service
+Wants=systemd-modules-load.service
+ConditionPathExists=/var/lib/nitroctl/state.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nitroctl restore
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

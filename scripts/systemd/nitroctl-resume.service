@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-apply nitroctl settings after suspend/hibernate
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+ConditionPathExists=/var/lib/nitroctl/state.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nitroctl restore
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

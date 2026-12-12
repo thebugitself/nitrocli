@@ -436,3 +436,80 @@ profile     : balanced -> performance -> quiet -> balanced
 | NitroSense **Fan RPM / temperatures** | mainline `acer-wmi` → `hwmon` | ✅ works |
 | NitroSense **Fan Auto/Max/Custom** | mainline `acer-wmi` → `hwmon` `pwm1/2` | ⚠ manual PWM only |
 | NitroSense **4-zone Keyboard RGB** | `acer-wmi-rgb` (this repo) → `zone1..4` | ✅ verified (write+read via EC) |
+
+> v2 moved all of the NitroSense features onto the single `acer-wmi-gaming`
+> driver — see section 7.
+
+---
+
+## 7. v2: the complete `WMBH` (GUID `7A4DDFE7`) method map
+
+Re-reading the full `WMBH` body in `re/acpi/ssdt14.dsl` (lines ~3609–4494)
+shows that this one GUID carries *every* NitroSense hardware feature, most of
+them as direct EC field accesses (no SMI), so their semantics are fully
+visible. `acer-wmi-gaming` (replaces `acer-wmi-rgb`) implements all of these;
+none of them need the mainline `acer-wmi` driver (which this machine had
+blacklisted in `/etc/modprobe.d/acer-blacklist.conf`, which is why
+performance profile / fans / temps were "missing" in v1).
+
+Buffers: `BHSK` 4 B, `BHGK` 8 B, `BHLK` 16 B, `BHGL` 12 B. Byte 0 of every
+reply is a status: `0` ok, `1` bad selector, `2` out of range, `3` not
+implemented.
+
+| Arg1 | NitroSense name | input bytes | effect / output | path |
+|---:|---|---|---|---|
+| `0x02` | SetGamingLED | `[0]=sel` 1: `[2]=0x10/0x11`→`TKST`; 8: `[5]`→`KBST`; 0x10: lightbar `LBST` | status | EC |
+| `0x04` | GetGamingLED | `[0]=sel` | `TKST&3` / `KBST` / `LBST` | EC |
+| `0x05` | GetGamingSysInfo | `[0]=0` caps; `[0]=1,[1]=idx` value | caps: `out[3..4]` = bitmap of idx-1 (`0x0227` → CPU temp, CPU fan, SYS temp, GPU fan, GPU temp); value: `out[1..2]` LE | EC `GGSI` |
+| `0x06` | SetGamingRgbKb | `{zone,r,g,b,logo,logoIdx}` | `KB1R..KB4B`, `LB1*/LB2*` | EC |
+| `0x07` | GetGamingRgbKb | `{zone}` | `{st,r,g,b}` | EC |
+| `0x0E` | SetGamingFanBehavior | u64 `fanBitmap \| cpuMode<<16 \| gpuMode<<22` (bitmap CPU=1 GPU=8; mode 1 auto, 2 max, 3 custom) | status | SMI |
+| `0x10` | SetGamingFanSpeed | `{group, pct}` group 1 CPU / 4 GPU / 5 GPU2; pct 0..100 (else st=2) | `CPUF`/`GPUF`/`GPU2` | EC |
+| `0x11` | GetGamingFanSpeed | `{group}` | `{st, pct}` | EC |
+| `0x12`/`0x13` | (fan table) | `{n}` | `FTBL` | EC |
+| `0x14` | SetGamingKBBacklight | `{mode,speed,bri,flag,dir,r,g,b,kles,target}` target 1 kb / 2 lightbar / else kb+sync | `KBLE,KBLS,KBBP,KBED,KBCR/G/B,KLES` | EC |
+| `0x15` | GetGamingKBBacklight | `{1 kb / 2 bar}` | `{st,mode,speed,bri,0xFF,dir,r,g,b,kles}` | EC |
+| `0x16` | SetGamingMiscSetting | `{index, value}` | see below | EC / SMI |
+| `0x17` | GetGamingMiscSetting | `{index}` | `{st, value}` | EC / SMI |
+
+Misc setting indexes (`0x16`/`0x17`):
+
+| idx | meaning | notes |
+|---:|---|---|
+| `0x01` | `TKST` | turbo-key state |
+| `0x02` | GPU mode (MUX) | SMI; NitroSense: 1 = discrete, 2 = hybrid; supported if idx `0x09` reads 3 |
+| `0x0A` | supported operation modes | read-only, **`0x13`** here = bits 0,1,4 = Quiet, Default, Performance |
+| `0x0B` | **operation mode** `OPMS` | 0 Quiet, 1 Default, 4 Performance (5 Turbo / 6 Eco on other models). The ASL also programs the Intel DTT policy (`\ODV0`, `IETM.ODVP`, `Notify(IETM, 0x88)`) and notifies the NVIDIA `NPCF` device — i.e. exactly what Windows does |
+| `0x0F` | `FMKY` | 1 → set, 2 → clear |
+
+Note the ASL accepts *any* value for idx `0x0B`; the driver only allows modes
+listed in idx `0x0A`. (The mainline `acer-wmi` predator-v4 path maps
+`performance` → 5 "turbo", which this firmware does not list.)
+
+### 7.1 Keyboard effect encoding (`0x14`)
+
+From `LightingDynamicUI.xaml.cs::Set_Dynamic_Keyboard` (u64, little endian):
+
+```
+byte0 mode   : 0 static (zone colours) | 1 breathing | 2 neon | 3 wave | 4 shifting | 5 zoom
+byte1 speed  : 1..9 (UI slider, default 5)
+byte2 bright : 0..100 (UI: (level-1)*25)
+byte3 flag   : 0x08 for wave (ASL: skip KBED when flag==8 && dir==0)
+byte4 dir    : 1 right, 2 left (wave / shifting)
+byte5..7     : R, G, B (breathing / shifting / zoom; neon & wave ignore colour)
+```
+
+Static brightness (`Change_Keyboard_Brightness`) is the same call with
+`mode = 0`. Effect state can be read back with `0x15`, which also tracks
+Fn-key brightness changes.
+
+### 7.2 Things deliberately *not* ported
+
+* GPU MUX switch (misc idx 2) — SMI-backed, needs a reboot, easy to brick a
+  display setup; left out.
+* Keyboard backlight auto-off timeout — goes through `WMISetFunction`
+  (pipe cmd 17) whose WMI target is resolved inside the native `PSSvc`;
+  not mapped yet.
+* NVIDIA "whisper mode" on Quiet — NVAPI, not firmware.
+* The BMOF (`WQAB`, 13454 B, DS-compressed) holds the official method names;
+  decoding it (e.g. with `bmfdec`) would confirm the names above.

@@ -1,0 +1,14 @@
+# nitroctl: let members of the nitroctl group (set at install time) change
+# keyboard lighting, fans, profile and the battery charge limit without sudo.
+#
+# The WMI drivers create their sysfs attributes root-only; this re-permissions
+# them once they exist:
+#  * acer-wmi-gaming attributes live on the bound WMI device -> "bind" event
+#  * acer-wmi-battery attributes live on the driver -> module "add" event
+#    (sent after module init, when the attributes already exist)
+
+ACTION=="bind", SUBSYSTEM=="wmi", DRIVER=="acer-wmi-gaming", \
+    RUN+="/usr/local/lib/nitroctl/nitroctl-perms gaming /sys%p"
+
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="acer_wmi_battery", \
+    RUN+="/usr/local/lib/nitroctl/nitroctl-perms battery"

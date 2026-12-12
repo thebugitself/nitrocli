@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/limits.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/acpi.h>
 #include <linux/version.h>
 #include <linux/wmi.h>
@@ -29,8 +30,8 @@ MODULE_ALIAS("wmi:" WMI_GUID);
 
 #ifdef pr_fmt
 #undef pr_fmt
-#define pr_fmt(fmt) "%s: " fmt, KBUILD_MODNAME
 #endif
+#define pr_fmt(fmt) "%s: " fmt, KBUILD_MODNAME
 
 /*
  * The Acer OEM software seems to always use this battery index,
@@ -153,14 +154,13 @@ get_battery_health_control_status(struct battery_info *bat_status)
 		return AE_ERROR;
 	}
 
-	ret = *((struct get_battery_health_control_status_output *)
-			obj->buffer.pointer);
-	if (obj->buffer.length != 8) {
+	if (obj->buffer.length != sizeof(ret)) {
 		pr_err("WMI battery status call returned a buffer of "
 		       "unexpected length %d\n", obj->buffer.length);
 		kfree(obj);
 		return AE_ERROR;
 	}
+	memcpy(&ret, obj->buffer.pointer, sizeof(ret));
 
 	bat_status->health_mode = ret.uFunctionList & HEALTH_MODE ?
 					  ret.uFunctionStatus[0] > 0 :
@@ -208,13 +208,19 @@ static acpi_status set_battery_health_control(u8 function, bool function_status)
 		return AE_ERROR;
 	}
 
-	ret = *((struct set_battery_health_control_output *)obj->buffer.pointer);
-
-	if (obj->buffer.length != 4) {
+	if (obj->buffer.length < sizeof(ret)) {
 		pr_err("WMI battery status set operation returned "
 			"a buffer of unexpected length %d\n",
 			obj->buffer.length);
 		status = AE_ERROR;
+	} else {
+		memcpy(&ret, obj->buffer.pointer, sizeof(ret));
+		if (ret.uReturn != 0) {
+			pr_warn("firmware rejected battery control request "
+				"(function %u, state %u): 0x%02x\n",
+				function, function_status, ret.uReturn);
+			status = AE_ERROR;
+		}
 	}
 
 	kfree(obj);
@@ -255,10 +261,21 @@ static acpi_status init_state(void)
 	return status;
 }
 
+static DEFINE_MUTEX(state_lock);
+
 static void update_state(void)
 {
-	struct battery_info old_state = battery_status;
-	get_battery_health_control_status(&battery_status);
+	struct battery_info old_state, new_state;
+
+	mutex_lock(&state_lock);
+	old_state = battery_status;
+	if (ACPI_FAILURE(get_battery_health_control_status(&new_state))) {
+		mutex_unlock(&state_lock);
+		return;
+	}
+	battery_status = new_state;
+	mutex_unlock(&state_lock);
+
 	if (battery_status.calibration_mode != old_state.calibration_mode)
 		pr_info("%s calibration mode\n",
 			battery_status.calibration_mode ? "enabled" :
@@ -284,16 +301,14 @@ static ssize_t temperature_show(struct device_driver *driver, char *buf)
 	if (value > U16_MAX)
 		return -ENXIO;
 
-	return sysfs_emit(buf, "%d\n", (value - 2731) * 100);
+	/* 0.1 K -> millidegree Celsius */
+	return sysfs_emit(buf, "%d\n", ((int)value - 2731) * 100);
 }
 
 static ssize_t health_mode_show(struct device_driver *driver, char *buf)
 {
-	int len = sprintf(buf, "%d\n", battery_status.health_mode);
-	if (len <= 0)
-		pr_err("Invalid sprintf len: %d\n", len);
-
-	return len;
+	update_state();
+	return sysfs_emit(buf, "%d\n", battery_status.health_mode);
 }
 
 static ssize_t health_mode_store(struct device_driver *driver, const char *buf,
@@ -301,14 +316,16 @@ static ssize_t health_mode_store(struct device_driver *driver, const char *buf,
 {
 	bool param_val;
 	int err;
+
 	if (battery_status.health_mode < 0)
-		return 0;
+		return -EOPNOTSUPP;
 
 	err = kstrtobool(buf, &param_val);
 	if (err)
 		return err;
 
-	set_battery_health_control(HEALTH_MODE, param_val);
+	if (ACPI_FAILURE(set_battery_health_control(HEALTH_MODE, param_val)))
+		return -EIO;
 	update_state();
 
 	return count;
@@ -316,11 +333,8 @@ static ssize_t health_mode_store(struct device_driver *driver, const char *buf,
 
 static ssize_t calibration_mode_show(struct device_driver *driver, char *buf)
 {
-	int len = sprintf(buf, "%d\n", battery_status.calibration_mode);
-	if (len <= 0)
-		pr_err("Invalid sprintf len: %d\n", len);
-
-	return len;
+	update_state();
+	return sysfs_emit(buf, "%d\n", battery_status.calibration_mode);
 }
 
 static ssize_t calibration_mode_store(struct device_driver *driver,
@@ -330,13 +344,14 @@ static ssize_t calibration_mode_store(struct device_driver *driver,
 	int err;
 
 	if (battery_status.calibration_mode < 0)
-		return 0;
+		return -EOPNOTSUPP;
 
 	err = kstrtobool(buf, &param_val);
 	if (err)
 		return err;
 
-	set_battery_health_control(CALIBRATION_MODE, param_val);
+	if (ACPI_FAILURE(set_battery_health_control(CALIBRATION_MODE, param_val)))
+		return -EIO;
 	update_state();
 
 	return count;
@@ -360,9 +375,12 @@ static const struct wmi_device_id acer_wmi_battery_id_table[] = {
 	{},
 };
 
+MODULE_DEVICE_TABLE(wmi, acer_wmi_battery_id_table);
+
 static struct wmi_driver acer_wmi_battery_driver = {
 	.driver = { .name = "acer-wmi-battery",
 		    .groups = acer_wmi_battery_groups },
+	.id_table = acer_wmi_battery_id_table,
 };
 
 static int __init acer_battery_init(void)

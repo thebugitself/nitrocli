@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=NitroSense for Linux
+GenericName=Laptop control center
+Comment=Keyboard lighting, fans, performance profile and battery care for Acer Nitro/Predator
+Exec=nitroctl gui
+Icon=computer
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=acer;nitro;predator;rgb;fan;battery;nitrosense;
+StartupNotify=true

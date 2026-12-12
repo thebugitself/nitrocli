@@ -1,0 +1,40 @@
+#!/bin/sh
+# Grant the nitroctl group write access to the driver attributes.
+# Called by udev (60-nitroctl.rules) and by install.sh.
+#   nitroctl-perms gaming [/sys/devices/.../7A4DDFE7-...]
+#   nitroctl-perms battery
+#   nitroctl-perms all
+GROUP="@GROUP@"
+
+fix() {
+    [ -e "$1" ] || return 0
+    chgrp "$GROUP" "$1" 2>/dev/null
+    chmod 0664 "$1" 2>/dev/null
+}
+
+gaming() {
+    dev="$1"
+    if [ -z "$dev" ]; then
+        for d in /sys/bus/wmi/drivers/acer-wmi-gaming/7A4DDFE7-*; do
+            [ -e "$d" ] && dev="$d"
+        done
+    fi
+    [ -n "$dev" ] || return 0
+    for a in zone1 zone2 zone3 zone4 kb_effect operation_mode fan_mode \
+             cpu_fan_speed gpu_fan_speed; do
+        fix "$dev/$a"
+    done
+}
+
+battery() {
+    for a in health_mode calibration_mode; do
+        fix "/sys/bus/wmi/drivers/acer-wmi-battery/$a"
+    done
+}
+
+case "$1" in
+    gaming) gaming "$2" ;;
+    battery) battery ;;
+    *) gaming; battery ;;
+esac
+exit 0

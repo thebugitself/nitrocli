@@ -1,324 +1,208 @@
 # nitroctl
 
-**Acer Care Center + NitroSense features for Linux, from the terminal.**
+**Acer NitroSense + Care Center for Linux — CLI and a small GTK app.**
 
-`nitroctl` re-implements the useful parts of Acer's Windows utilities —
-**Acer Care Center** (battery charge limiter / calibration) and **NitroSense**
-(4-zone keyboard RGB, performance profile, fan & temperature monitoring) — as a
-small CLI for Acer Nitro / Predator laptops on Linux.
+`nitroctl` re-implements the hardware features of Acer's Windows utilities for
+Acer Nitro / Predator laptops: keyboard lighting and effects, performance
+profile, fan control, temperatures and fan speeds, the battery charge limiter,
+and calibration. It talks to the firmware through two small kernel drivers that
+were reverse engineered from the OEM ACPI tables and the NitroSense / Care
+Center binaries.
 
-Developed and verified on an **Acer Nitro 5 AN515-58** (`Jimny_ADH`),
-Arch Linux, kernel `7.2.6-zen2-1-zen`, Wayland/Hyprland.
+Developed and verified on an **Acer Nitro 5 AN515-58** (`Jimny_ADH`, BIOS
+V2.19), Arch Linux, `linux-zen` 7.2, Wayland/Hyprland.
 
 ---
 
 ## Features
 
-| Feature | Windows app it comes from | Linux backend | Status |
-|---|---|---|---|
-| **Battery charge limit** (stop charging at ~80%) | Care Center | `acer-wmi-battery` (this repo) | ✅ verified |
-| **Battery calibration** (charge/discharge cycle) | Care Center | `acer-wmi-battery` | ✅ verified |
-| **Battery temperature** | Care Center | `acer-wmi-battery` | ✅ verified |
-| **4-zone keyboard RGB** | NitroSense | `acer-wmi-rgb` (this repo) | ✅ verified (write + read-back via EC) |
-| **Performance profile** (quiet/balanced/performance) | NitroSense | mainline `acer-wmi` → `platform-profile` | ✅ verified |
-| **Fan RPM + temperatures** | NitroSense | mainline `acer-wmi` → `hwmon` | ✅ verified |
-| **Manual fan speed** | NitroSense | mainline `acer-wmi` → `hwmon` `pwm1/2` | ✅ verified (overrides firmware; needs `fan auto` to restore) |
-| Environment / support check | — | — | ✅ `nitroctl doctor` |
+| Feature | From | Backend | CLI | GUI |
+|---|---|---|---|---|
+| 4-zone keyboard colours | NitroSense | `acer-wmi-gaming` | `rgb set / zones` | Lighting |
+| Lighting effects: breathing, neon, wave, shifting, zoom (speed, direction, colour) | NitroSense | `acer-wmi-gaming` | `rgb effect` | Lighting |
+| Keyboard brightness / off (follows Fn keys) | NitroSense | `acer-wmi-gaming` | `rgb brightness / off` | Lighting, Dashboard |
+| Performance profile: Quiet / Balanced / Performance | NitroSense | `acer-wmi-gaming` (+ `platform_profile`) | `perf` | Dashboard |
+| Fan mode Auto / Max / Custom, per-fan duty | NitroSense | `acer-wmi-gaming` | `fan` | Cooling |
+| CPU / GPU / system temperature, CPU / GPU fan RPM | NitroSense | `acer-wmi-gaming` → hwmon `acer_nitro` | `sensors`, `watch` | Dashboard, Cooling |
+| Battery charge limit (~80%) | Care Center | `acer-wmi-battery` | `battery limit` | Battery, Dashboard |
+| Battery calibration | Care Center | `acer-wmi-battery` | `battery calibrate` | Battery |
+| Battery health, wear, power, time left, temperature | Care Center | `acer-wmi-battery` + `power_supply` | `battery info` | Battery |
+| Settings restored at boot and after resume | — | `nitroctl-restore/resume.service` | `save`, `restore` | ☰ → Save |
+| Self-diagnosis | — | — | `doctor` | ☰ → Driver status |
 
-> Every ACPI/WMI/EC detail above was reverse engineered from the OEM Windows
-> binaries and this laptop's own ACPI tables — see
-> [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md) and the raw
+The performance profile is also registered as a kernel `platform_profile`, so
+GNOME / KDE power-profile switchers and `powerprofilesctl` work too.
+
+**The mainline `acer-wmi` driver is not needed.** v1 relied on it for the
+profile, fans and temperatures; on machines where it is blacklisted (it often
+is, because of rfkill/Wi-Fi problems) those features silently disappeared. v2
+drives them directly.
+
+> All firmware details — the WMI GUID map, every `WMBH` method id, buffer
+> layouts and the NitroSense bit packing — are documented in
+> [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md), with the raw
 > evidence in [`re/`](re/).
 
 ---
 
-## How it works (short version)
+## Install
 
-The OEM Windows tools contain **no ring-0 drivers** for these features. Both are
-thin clients:
+Requirements:
+
+* An Acer laptop whose firmware exposes WMI GUID `7A4DDFE7-…` (gaming) and/or
+  `79772EC5-…` (battery). Check: `ls /sys/bus/wmi/devices | grep -iE '7A4DDFE7|79772EC5'`
+* Kernel headers matching `uname -r` **exactly** (`linux-zen-headers` etc.).
+* Python ≥ 3.9. For the GUI: GTK 4 + libadwaita ≥ 1.7 + PyGObject
+  (Arch: `pacman -S python-gobject gtk4 libadwaita`).
+
+```bash
+git clone … nitroctl && cd nitroctl
+sudo ./scripts/install.sh
+```
+
+`install.sh` builds both drivers in a temporary directory (your checkout never
+gets root-owned files), installs them for the running kernel, unloads the old
+`acer-wmi-rgb` driver, installs `nitroctl` to `/usr/local`, adds a desktop
+entry, a udev rule that lets your admin group (`wheel`/`sudo`; override with
+`NITRO_GROUP=…`) change settings **without sudo**, and enables the restore
+services. It finishes with `nitroctl doctor`.
+
+> After a kernel update, run `sudo ./scripts/install.sh` again (the modules are
+> built per kernel). Remove everything with `sudo ./scripts/uninstall.sh`
+> (`--purge` also deletes saved settings).
+
+### Try without installing
+
+```bash
+make -C kernel
+sudo rmmod acer_wmi_rgb 2>/dev/null; sudo insmod kernel/acer-wmi-gaming.ko
+sudo insmod kernel/acer-wmi-battery.ko     # if not already loaded
+./cli/nitroctl doctor
+./cli/nitroctl gui                          # changes ask for your password (pkexec) until installed
+./scripts/verify.sh                         # read-only driver self-test (-w as root: write test)
+```
+
+---
+
+## GUI
+
+```bash
+nitroctl gui           # or "NitroSense for Linux" in your app launcher
+```
+
+Four pages: **Dashboard** (live temperature / fan gauges, profile switch,
+battery, quick toggles), **Lighting** (effect, brightness, speed, direction,
+zone colour pickers, presets, live keyboard preview), **Cooling** (gauges,
+Auto/Max/Custom, per-fan sliders) and **Battery** (charge, health, power,
+charge limit, calibration, details). If your user cannot write the driver
+files yet, changes go through `pkexec` (password prompt) instead of failing.
+
+---
+
+## CLI
 
 ```
-NitroSense.exe ──pipe──► PSSvc ──┐
-                                 ├──► ACPI-WMI (\root\wmi) ──► Embedded Controller (EC)
-Care Center  ──pipe──► ACCStd ───┘
+nitroctl                      overview (profile, sensors, lighting, battery)
+nitroctl doctor               what works, what doesn't, and how to fix it
+nitroctl gui                  open the app
 ```
 
-Linux already speaks ACPI-WMI, so the logic ports directly:
+### Keyboard lighting
 
-* **Battery limiter / calibration / temperature** → GUID `79772EC5-…`,
-  ACPI method `WMBE`. Handled by the bundled `acer-wmi-battery` module.
-* **Keyboard RGB** → GUID `7A4DDFE7-…`, ACPI method `WMBH`. Handled by the
-  bundled `acer-wmi-rgb` module, which writes zone colours into EC RAM.
-* **Profile + fans + temps** → already implemented by the mainline `acer-wmi`
-  driver (`platform-profile` and `hwmon`).
+```bash
+nitroctl rgb                                  # current effect + zone colours
+nitroctl rgb set 8a2be2                       # all zones, static
+nitroctl rgb set ff0000 -z 1,2                # zones 1 and 2
+nitroctl rgb zones ff0000 ffa000 00ff6a 0080ff   # 4 zones left -> right
+nitroctl rgb effect wave -s 7 -d left         # wave, speed 7, right-to-left
+nitroctl rgb effect breathing -c 00e5ff       # breathing in cyan
+nitroctl rgb effect neon                      # neon / spectrum cycle
+nitroctl rgb effect shifting -c ff00c8 -d right
+nitroctl rgb effect zoom -c ffffff -s 9
+nitroctl rgb brightness 50                    # 0-100
+nitroctl rgb off
+```
 
-Full protocol write-up (WMI GUID map, method IDs, IPC framing, the OEM
-`gmInput` bit layouts): [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md).
+Effects: `static breathing neon wave shifting zoom`; speed `1-9`; brightness
+`0-100`; direction `left|right` (wave, shifting); colour for breathing,
+shifting, zoom.
+
+### Performance profile
+
+```bash
+nitroctl perf                     # current + choices
+nitroctl perf quiet               # = nitroctl perf set quiet
+nitroctl perf balanced
+nitroctl perf performance
+```
+
+Choices come from the firmware (`quiet balanced performance` on AN515-58).
+
+### Fans and sensors
+
+```bash
+nitroctl sensors                  # CPU/GPU/system °C, fan RPM, fan mode
+nitroctl watch                    # live view (Ctrl-C to quit)
+nitroctl fan max                  # both fans full speed
+nitroctl fan custom 60 70         # CPU 60%, GPU 70%
+nitroctl fan set gpu 80           # one fan (switches it to custom)
+nitroctl fan auto                 # back to firmware control
+```
+
+Custom duty is clamped to ≥ 20 % unless you pass `--force`.
+
+### Battery (Care Center)
+
+```bash
+nitroctl battery                  # limit, calibration, temperature, charge
+nitroctl battery info             # + health/wear, power, voltage, cycles, model
+nitroctl battery limit on         # stop charging at ~80 %
+nitroctl battery limit off        # charge to 100 %
+nitroctl battery calibrate on     # charge -> discharge -> charge (keep AC in)
+nitroctl battery calibrate off
+```
+
+### Persistence
+
+The EC forgets lighting on power loss and some firmware resets the profile on
+resume. Every successful change is recorded in `/var/lib/nitroctl/state.json`;
+`nitroctl-restore.service` (boot) and `nitroctl-resume.service` (after sleep)
+run `nitroctl restore`. `nitroctl save` snapshots the current hardware state
+explicitly. Calibration is never restored.
 
 ---
 
 ## Compatibility
 
-**Not limited to the AN515-58** — each feature maps to a WMI GUID, and it works
-wherever your firmware exposes that GUID. Verified running only on AN515-58;
-the rest is derived from the OEM app's own model list, the mainline driver's
-quirk table, and the community battery-driver model list.
+Each feature depends on a WMI GUID, not on the model name:
 
-| Layer | Depends on | Breadth |
+| Layer | Needs | Breadth |
 |---|---|---|
-| **Battery limiter / calibration / temp** | WMI GUID `79772EC5-…` in firmware | Broad — confirmed on many Acer laptops (Nitro 5 AN515-57/58, AN517-54, Nitro V15 ANV15-51, Nitro 16/ANV16-42, Predator Helios Neo 16 PHN16-71, Triton 300 SE, plus Aspire/Swift/Enduro/TravelMate models) |
-| **Performance profile + fans + temps** | mainline `acer-wmi` | AN515-58 has its own quirk; several Predators too. Other Nitro/Predator models usually work via the `predator_v4=1` module param (or `force_caps=<bitmask>`) |
-| **4-zone keyboard RGB** | WMI GUID `7A4DDFE7-…` in firmware | The shipped NitroSense supports 28 Nitro/Predator models, all with 4-zone RGB (`LightingType=1`, `PerKey=0`) → interface is shared, but confirm per model |
+| Lighting, effects, fans, sensors, profile | GUID `7A4DDFE7-…` (`WMBH`) | NitroSense ships 28 Nitro/Predator model configs, all 4-zone (`PerKey=0`) with CPU+GPU fans. The driver reads the sensor and profile capability bitmaps from the firmware and only exposes what it reports. |
+| Charge limit / calibration / battery temp | GUID `79772EC5-…` (`WMBE`) | Broad — many Nitro, Predator, Aspire, Swift, TravelMate models (see [frederik-h/acer-wmi-battery](https://github.com/frederik-h/acer-wmi-battery)) |
 
-### Check any Acer model
-
-```bash
-# do the firmwares expose the GUIDs we need? (run before loading anything)
-ls /sys/bus/wmi/devices/ | grep -i 79772EC5   # -> battery limiter
-ls /sys/bus/wmi/devices/ | grep -i 7A4DDFE7   # -> keyboard RGB
-
-# after loading the modules, this is the authoritative check:
-nitroctl doctor
-```
-
-`nitroctl doctor` reporting `[OK]` for a driver means the module bound, which in
-turn means the GUID is present and the methods were reachable.
-
-**If the performance profile / fans are missing on a model that isn't in the
-mainline quirk table**, load the mainline driver with:
-
-```bash
-sudo modprobe -r acer-wmi
-sudo modprobe acer-wmi predator_v4=1        # platform-profile + hwmon
-```
-
-If that is not enough, `force_caps=<value>` lets you set the capability bitmask
-directly (see `modinfo acer-wmi`).
-
-### Per-model differences (from the shipped NitroSense)
-
-The OEM app ships 28 per-model config directories, grouped by `MachineType`:
-`0` (older UI), `1`, and `2` (2022+ "Octavia" UI). Every one of them declares
-4 lighting zones and CPU+GPU fans, so the RGB/fan commands are the same shape
-across models — the AN515-58 simply happens to be `MachineType=2`, which is why
-this port used the "Octavia" UI paths.
-
-> Only AN515-58 was physically tested here. On another model, start with
-> `nitroctl doctor` and the two `ls` checks above before assuming anything.
+Only the AN515-58 was physically tested. On another model run `nitroctl
+doctor` and `./scripts/verify.sh` first.
 
 ---
 
-## Requirements
+## Troubleshooting
 
-* An Acer Nitro / Predator laptop that exposes the WMI GUIDs above
-  (verified on AN515-58). Run `nitroctl doctor` to check.
-* A kernel with the `wmi` bus and the in-tree `acer-wmi` module
-  (`CONFIG_ACER_WMI=m`, present in Arch/`linux-zen`).
-* Kernel headers/build tree matching `uname -r` **only if you build the modules
-  from source** (see the note below).
-* Python 3.8+ for the CLI (no third-party packages).
+`nitroctl doctor` diagnoses all of the following and prints the fix.
 
-### Kernel headers vs. running kernel
-
-The `linux-*-headers` package must match `uname -r` **exactly** or the built
-`.ko` will not load. On Arch the headers package often moves ahead of the
-installed kernel (e.g. headers `7.2.9` while the running kernel is `7.2.6`).
-`install.sh` and `make` both use `/lib/modules/$(uname -r)/build`, so you need
-headers for the **running** kernel. If they are not in the repos, fetch them
-from the Arch Linux Archive:
-
-```bash
-# figure out the exact running kernel, e.g. 7.2.6-zen2-1-zen
-uname -r
-# download the matching headers and extract just the build tree
-curl -LO https://archive.archlinux.org/packages/l/linux-zen-headers/linux-zen-headers-<uname-r>-x86_64.pkg.tar.zst
-tar --zstd -xf linux-zen-headers-*.pkg.tar.zst usr/lib/modules/<uname-r>/build
-# build against the extracted tree
-make -C kernel KDIR="$PWD/usr/lib/modules/<uname-r>/build"
-```
-
-Debian/Ubuntu: `sudo apt install linux-headers-$(uname -r)`.
-
----
-
-## Installation
-
-### A. Just try it (no install)
-
-The three drivers are what provide the interfaces; load them first (once per
-boot), then use the CLI straight from the source tree.
-
-```bash
-cd ~/Project/reverse/nitroctl
-
-# load the modules (run once per boot)
-sudo modprobe acer-wmi-battery acer-wmi-rgb
-#   or, before installing anywhere:
-#   sudo insmod kernel/acer-wmi-battery.ko && sudo insmod kernel/acer-wmi-rgb.ko
-
-# sanity check
-./cli/nitroctl doctor
-./cli/nitroctl battery status
-```
-
-### B. Full install (recommended)
-
-Installs the modules for the running kernel, puts `nitroctl` in
-`/usr/local/bin` (so **`sudo nitroctl` works** — sudo's `secure_path` does not
-include `~/.local/bin`), and configures boot-time loading + a udev rule.
-
-```bash
-cd ~/Project/reverse/nitroctl
-sudo ./scripts/install.sh
-```
-
-After this:
-
-```bash
-sudo nitroctl battery limit on     # works
-```
-
-Uninstall:
-
-```bash
-sudo ./scripts/uninstall.sh
-```
-
-### C. Run the RGB without sudo
-
-By default the sysfs attributes are root-owned, so `nitroctl rgb set` needs
-root. The bundled udev rule (installed by option B) relaxes them to
-group-writable. To install it on its own:
-
-```bash
-sudo install -m 0644 scripts/udev/60-acer-nitro-rgb.rules /etc/udev/rules.d/
-sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=wmi
-```
-
-Then a normal user can run `nitroctl rgb set ...`.
-
-### D. Persist a colour / profile at login
-
-Edit and enable the example unit, or call `nitroctl` from your window
-manager's autostart:
-
-```bash
-sudo cp scripts/systemd/nitro-rgb.service /etc/systemd/system/
-sudo systemctl enable --now nitro-rgb.service
-```
-
-For Hyprland, add to `~/.config/hypr/hyprland.conf`:
-```
-exec-once = nitroctl rgb set 8a2be2
-exec-once = nitroctl perf set balanced
-```
-
----
-
-## Usage
-
-```
-nitroctl <command> [options]
-```
-
-Commands: `battery`, `rgb`, `perf`, `fan`, `doctor`.
-
-### Battery (Care Center)
-
-```bash
-nitroctl battery status            # limit + calibration + temperature
-nitroctl battery limit on          # stop charging at ~80%   [needs root]
-nitroctl battery limit off         # charge to 100%         [needs root]
-nitroctl battery calibrate on      # start calibration cycle [needs root]
-nitroctl battery calibrate off     # stop calibration        [needs root]
-nitroctl battery temp              # raw battery temperature (0.1 K units)
-```
-
-### Keyboard RGB (NitroSense)
-
-```bash
-nitroctl rgb get                       # current colours of all 4 zones
-nitroctl rgb set 8a2be2                # whole keyboard           [needs root]
-nitroctl rgb set ff0000 -z 1,2         # only zones 1 and 2       [needs root]
-nitroctl rgb set 00ff00 -z 3           # only zone 3              [needs root]
-nitroctl rgb off                       # all zones off            [needs root]
-```
-
-### Performance profile (NitroSense)
-
-```bash
-nitroctl perf                          # show current + available profiles
-nitroctl perf list                     # same
-nitroctl perf set quiet                # cool & quiet             [needs root]
-nitroctl perf set balanced             # default                  [needs root]
-nitroctl perf set performance          # max performance          [needs root]
-```
-
-Available choices on the reference machine:
-`low-power quiet balanced balanced-performance performance`.
-
-### Fans & temperatures (NitroSense)
-
-```bash
-nitroctl fan status                    # fan RPM, temperatures, PWM mode
-nitroctl fan set 1 70                  # CPU fan -> 70% (manual)  [needs root]
-nitroctl fan set 2 100                 # GPU fan -> 100%          [needs root]
-nitroctl fan auto                      # return control to firmware [needs root]
-```
-
-### Environment check
-
-```bash
-nitroctl doctor
-```
-
-Example output:
-
-```
-nitroctl 1.0.0  |  host check
-------------------------------------------------------------
-[OK  ] machine                Nitro AN515-58
-[OK  ] acer-wmi (in-tree)     platform-profile + fans + temps
-[OK  ] acer-wmi-battery       charge limiter available
-[OK  ] acer-wmi-rgb           keyboard RGB available
-[OK  ] hwmon (fans/temps)     /sys/devices/platform/acer-wmi/hwmon/hwmon8
-[OK  ] platform-profile       balanced
-```
-
----
-
-## Examples
-
-```bash
-# Desk work at a cafe, plugged in all day -> preserve battery life
-sudo nitroctl battery limit on
-
-# Gaming session -> max performance + red keyboard
-sudo nitroctl perf set performance
-sudo nitroctl rgb set ff0000
-
-# Night time -> quiet fans, RGB off
-sudo nitroctl perf set quiet
-sudo nitroctl rgb off
-
-# Watch temperatures while compiling / rendering
-watch -n2 nitroctl fan status
-```
-
----
-
-## Verifying the RGB driver
-
-The bundled script exercises the full read → write → read-back round trip
-against the EC (safe to re-run; it is idempotent):
-
-```bash
-sudo ./scripts/verify-rgb.sh 00ff00     # set all zones green, then read back
-sudo ./scripts/verify-rgb.sh ff0000     # restore the default
-```
-
-A `SUCCESS:` line means the EC stored the value; check the physical keyboard to
-confirm the LEDs changed.
+* **Profile / fans / temperatures missing** — `acer-wmi-gaming` not loaded or
+  not installed for the running kernel: `sudo ./scripts/install.sh`.
+* **`modprobe: FATAL: Module … not found`** — the module was built in the
+  source tree but not installed for `uname -r`: run `install.sh`.
+* **`Invalid module format`** — built against different headers than the
+  running kernel (`modinfo -F vermagic kernel/*.ko` vs `uname -r`; the `-zenN`
+  suffix must match too).
+* **`Permission denied`** — install the udev rule (`install.sh`), make sure
+  your user is in the chosen group, then log out/in. Or use `sudo`.
+* **Fans stuck at a fixed speed** — custom/max mode overrides firmware
+  control: `nitroctl fan auto`.
+* **Old setup**: the previous `acer-wmi-rgb` driver binds the same GUID and
+  must be unloaded (`install.sh` does it; the new modprobe config blacklists it).
 
 ---
 
@@ -326,83 +210,33 @@ confirm the LEDs changed.
 
 ```
 nitroctl/
-├── cli/nitroctl                     # the CLI (single dependency-free Python file)
 ├── kernel/
-│   ├── acer-wmi-battery.c           # battery health/calibration/temp WMI driver
-│   ├── acer-wmi-rgb.c               # 4-zone keyboard RGB WMI driver
+│   ├── acer-wmi-gaming.c     # WMBH driver: zones, effects, profile, fans, hwmon, platform_profile
+│   ├── acer-wmi-battery.c    # WMBE driver: charge limit, calibration, battery temp
 │   └── Makefile
-├── docs/REVERSE_ENGINEERING.md      # full protocol write-up
-├── re/                              # evidence: ACPI tables, decompiled sources, tools
-│   ├── acpi/ssdt14.dsl              # the ACPI table holding the Acer WMI methods
-│   ├── acpi/WMI_GUID_MAP.txt        # decoded GUID -> method map
-│   ├── decompiled/                  # key OEM .NET sources (IPC framing, bit packing)
-│   └── tools/decode_wdg.py          # ACPI _WDG decoder
-└── scripts/
-    ├── install.sh  uninstall.sh
-    ├── verify-rgb.sh
-    ├── modules-load.d/  modprobe.d/  udev/  systemd/
+├── nitroctl/                 # Python package
+│   ├── core.py               # sysfs backend (shared)
+│   ├── cli.py                # command line
+│   └── gui.py                # GTK4 / libadwaita app
+├── cli/nitroctl              # launcher
+├── scripts/
+│   ├── install.sh  uninstall.sh  verify.sh  nitroctl-perms
+│   └── udev/  systemd/  modprobe.d/  modules-load.d/  desktop/
+├── docs/REVERSE_ENGINEERING.md
+└── re/                       # ACPI tables, decompiled OEM sources, tools
 ```
 
----
+## Safety notes
 
-## Troubleshooting
+* Fan *custom* / *max* bypass the firmware curve; the EC still has its own
+  thermal shutdown, but prefer profiles for everyday use.
+* The charge limiter is a firmware 2-state toggle (~80 % / 100 %), not an
+  arbitrary percentage.
+* The GPU MUX switch that NitroSense offers is deliberately not implemented.
 
-**`sudo: nitroctl: command not found`**
-`sudo` uses its own `secure_path` that does not include `~/.local/bin`. Either
-run `sudo ./scripts/install.sh` (installs to `/usr/local/bin`), or call the
-full path: `sudo ~/Project/reverse/nitroctl/cli/nitroctl ...`.
+## Credits / License
 
-**`ERR: acer-wmi-rgb driver not loaded` / `acer-wmi-battery driver not loaded`**
-The module is not loaded. `sudo modprobe acer-wmi-battery acer-wmi-rgb`, or
-`sudo insmod kernel/<module>.ko`. `nitroctl doctor` shows which are present.
-
-**`insmod: ERROR: could not insert module ...: File exists`**
-Not an error — the module is already loaded. Check with
-`lsmod | grep acer_wmi`. Re-running `insmod` is unnecessary.
-
-**The built module will not load (`invalid module format`)**
-Headers/running-kernel mismatch. Use the prebuilt `.ko`, or build against
-matching headers (see "Kernel headers vs. running kernel" above).
-
-**RGB changes are not saved after reboot**
-The EC resets zone colours on power cycle. Persist them with the systemd unit
-or an `exec-once` line (see Installation, D).
-
-**`Permission denied` writing to `/sys/...`**
-Those attributes are root-only. Use `sudo`, or install the udev rule
-(Installation, C).
-
-**Fans stayed at a fixed speed after `fan set`**
-`fan set` writes the hwmon PWM in *manual* mode, which overrides firmware
-control. Restore it with `nitroctl fan auto`.
-
----
-
-## Notes & caveats
-
-* **The battery limiter is a 2-state toggle** — on ≈ 80 %, off = 100 %. There is
-  no arbitrary percentage knob; that is a firmware limitation, not a bug. The
-  ACPI battery trip point (`_BTP`) is *not* the charge limiter.
-* **RGB is 4 zones, not per-key.** This panel reports `PerKey=0` in the OEM
-  config; animated effects are firmware-side. The CLI sets static zone colours.
-* **`fan set` overrides firmware fan control** and is clamped to ≥ 20 % to avoid
-  overheating. Prefer `nitroctl perf set ...` for normal use and reserve manual
-  PWM for special cases.
-* Only a **single battery** is assumed (matching what the OEM software does).
-* Everything here was verified on one machine (AN515-58). Other models that
-  expose the same WMI GUIDs should work; `nitroctl doctor` tells you.
-
----
-
-## Credits
-
-* Battery WMI protocol cross-checked against the community driver
-  [`frederik-h/acer-wmi-battery`](https://github.com/frederik-h/acer-wmi-battery)
-  (same GUID and method IDs), on whose supported-model list the AN515-58 appears.
-* Performance-profile / fan / temperature support comes from the mainline
-  Linux `acer-wmi` driver.
-
-## License
-
-Kernel modules: **GPL-2.0-or-later** (required for kernel modules).
-CLI and scripts: **MIT**.
+Battery WMI protocol cross-checked against
+[`frederik-h/acer-wmi-battery`](https://github.com/frederik-h/acer-wmi-battery)
+(on whose model list the AN515-58 appears). Kernel modules: GPL-2.0-or-later.
+CLI, GUI and scripts: MIT.
